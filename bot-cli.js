@@ -9,7 +9,7 @@ if (fs.existsSync(envPath)) {
 }
 
 const TOKEN = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
-const OWNER = process.env.GH_OWNER || 'griffithbuildwiseestimation-cmd';
+const OWNER = process.env.GH_OWNER || 'phillipbuildwiseestimation-cloud';
 const REPO = process.env.GH_REPO || 'whatsapp-bot';
 
 const command = process.argv[2]?.toLowerCase();
