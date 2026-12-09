@@ -4,6 +4,9 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const https = require('https');
+const http = require('http');
+const NodeCache = require('node-cache');
 const fileType = require('file-type');
 const { browserHttpsAgent, applyPixeldrainWorkerProxy, isAdLink, fetchHtmlWithRetry, fetchTmdbMetadata, fetchTmdbById, downloadYoutubeVideoUrl, scrapePostPage, resolveLandingLink, resolveVcloudLink, resolveFinalUrl, scrapeAllPostLinks, extractDirectDownloadLinks, extractSubOptions, searchHdhub4u, extractSeriesVcloudLinks } = require('../Utils/movie_scraper');
 const { searchStreamImdb, getMediaDetails, getEpisodeEmbedUrl, resolveStreamOptions, downloadStreamWithFFmpeg, verifyMediaFile } = require('../Utils/streamimdb_scraper');
@@ -335,7 +338,7 @@ function generateCustomFileName(state, primaryHost) {
     return result;
 }
 
-const { execSync, exec } = require('child_process');
+const { execSync, exec, spawn } = require('child_process');
 const util = require('util');
 const execAsync = util.promisify(exec);
 
@@ -355,27 +358,144 @@ function stopSocketKeepAlive() {
     }
 }
 
-async function waitForConnectionReady(conn, maxWaitMs = 15000) {
-    const activeConn = conn || _connInstance;
-    if (!activeConn) return false;
-    
-    // If activeConn has no tracked ws object, or ws.readyState is 1 (OPEN) or undefined, socket is ready
-    if (!activeConn.ws || activeConn.ws.readyState === 1 || activeConn.ws.readyState === undefined) {
-        return true;
+let _connInstance = null;
+let _isConnOpen = false;
+let _connReadyWaiters = [];
+
+function isSocketOpen(sock) {
+    if (!sock) return false;
+    if (sock === _connInstance && !_isConnOpen) return false;
+    if (sock.ws) {
+        if (typeof sock.ws.isOpen === 'boolean') return sock.ws.isOpen;
+        if (typeof sock.ws.isClosed === 'boolean') return !sock.ws.isClosed;
+        if (typeof sock.ws.readyState === 'number') return sock.ws.readyState === 1;
     }
-    
-    console.log(`[DanieWatch] ⏳ WhatsApp WebSocket state is ${activeConn.ws.readyState}. Waiting up to ${maxWaitMs / 1000}s for reconnection...`);
+    return sock === _connInstance ? _isConnOpen : true;
+}
+
+function getLiveConn(fallbackConn = null) {
+    // Always prefer the latest active socket instance tracked by initUpsertListener
+    if (_connInstance) return _connInstance;
+    return fallbackConn;
+}
+
+function notifyConnectionClosed(closedConn = null) {
+    if (!closedConn || closedConn === _connInstance) {
+        _isConnOpen = false;
+        console.log('[DanieWatch] 🔌 Active socket marked closed; pending uploads will wait for reconnection.');
+    }
+}
+
+function resolveConnectionReadyWaiters() {
+    if (_connReadyWaiters.length === 0) return;
+    const waiters = _connReadyWaiters.splice(0, _connReadyWaiters.length);
+    for (const resolve of waiters) {
+        try { resolve(true); } catch (_) {}
+    }
+}
+
+function sleepAbortable(ms, abortSignal = null) {
+    if (abortSignal && abortSignal.aborted) {
+        return Promise.reject(new Error('Aborted'));
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new Error('Aborted'));
+        };
+        const timer = setTimeout(() => {
+            if (abortSignal) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+            resolve();
+        }, ms);
+        if (abortSignal) {
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
+function withTimeoutAndAbort(promise, timeoutMs, label = 'Operation', abortSignal = null) {
+    if (abortSignal && abortSignal.aborted) {
+        return Promise.reject(new Error('Aborted'));
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+            if (timer) clearTimeout(timer);
+            if (abortSignal && onAbort) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+        };
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error('Aborted'));
+        };
+        const timer = (timeoutMs && timeoutMs > 0) ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`));
+        }, timeoutMs) : null;
+
+        if (abortSignal) {
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        Promise.resolve(promise).then(
+            (val) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve(val);
+            },
+            (err) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(err);
+            }
+        );
+    });
+}
+
+async function waitForConnectionReady(conn, maxWaitMs = 60000, abortSignal = null) {
+    if (abortSignal && abortSignal.aborted) {
+        throw new Error('Aborted');
+    }
+    let liveConn = getLiveConn(conn);
+    if (liveConn && isSocketOpen(liveConn)) {
+        return liveConn;
+    }
+
+    console.log(`[DanieWatch] ⏳ WhatsApp socket not open yet. Waiting up to ${Math.round(maxWaitMs / 1000)}s for reconnection...`);
     const startTime = Date.now();
     while (Date.now() - startTime < maxWaitMs) {
-        await new Promise(r => setTimeout(r, 1000));
-        const currentConn = conn || _connInstance;
-        if (currentConn && (!currentConn.ws || currentConn.ws.readyState === 1 || currentConn.ws.readyState === undefined)) {
-            console.log('[DanieWatch]  WhatsApp WebSocket re-connected and ready!');
-            return true;
+        if (abortSignal && abortSignal.aborted) {
+            throw new Error('Aborted');
+        }
+        // Race between instant wakeup from initUpsertListener() and 1s polling interval
+        let waiterFn = null;
+        const waiterPromise = new Promise((resolve) => {
+            waiterFn = resolve;
+            _connReadyWaiters.push(resolve);
+        });
+        try {
+            await Promise.race([waiterPromise, sleepAbortable(1000, abortSignal)]);
+        } finally {
+            const idx = _connReadyWaiters.indexOf(waiterFn);
+            if (idx !== -1) _connReadyWaiters.splice(idx, 1);
+        }
+        liveConn = getLiveConn(conn);
+        if (liveConn && isSocketOpen(liveConn)) {
+            console.log('[DanieWatch] ✅ WhatsApp WebSocket re-connected and ready!');
+            return liveConn;
         }
     }
-    console.warn('[DanieWatch]  Timeout waiting for WebSocket reconnection. Attempting upload anyway...');
-    return false;
+    console.warn('[DanieWatch] ⚠️ Timeout waiting for WebSocket reconnection. Proceeding with latest socket...');
+    return getLiveConn(conn);
 }
 
 function getFFmpegPath() {
@@ -627,8 +747,289 @@ const SETTINGS_PATH = path.join(__dirname, '..', '..', 'session', 'download_sett
 const _primedSessions = new Set();
 const pendingGroupConfirmations = new Map();
 
+// ── Sent message proto cache (4-hour TTL) for group Signal decryption & media retry receipts ──
+const _sentMsgProtoCache = new NodeCache({ stdTTL: 14400, checkperiod: 300, maxKeys: 600 });
+
+function getCachedSentMessage(msgId) {
+    if (!msgId) return undefined;
+    return _sentMsgProtoCache.get(msgId);
+}
+
+// ── High-throughput pooled HTTPS agent for WhatsApp CDN uploads ──
+const _waTurboUploadAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15000,
+    maxSockets: 16,
+    maxFreeSockets: 8
+});
+
+const WA_MEDIA_PATH_MAP = {
+    image: '/mms/image',
+    video: '/mms/video',
+    document: '/mms/document',
+    audio: '/mms/audio',
+    sticker: '/mms/image',
+    'thumbnail-link': '/mms/image',
+    'product-catalog-image': '/product/image',
+    'md-app-state': '',
+    'md-msg-hist': '/mms/md-app-state',
+    'biz-cover-photo': '/pps/biz-cover-photo'
+};
+
+/**
+ * Streams an encrypted media file to a WhatsApp CDN endpoint with 4 MB read buffers,
+ * TCP_NODELAY, socket inactivity timeout, slow-host failover, and strict byte/HTTP verification.
+ */
+function streamEncryptedUploadToHost({ url, filePath, fileSize, headers, hasFallbackHost, abortSignal }, redirectCount = 0) {
+    if (redirectCount > 5) {
+        return Promise.reject(new Error('Too many redirects during WhatsApp media upload'));
+    }
+    if (abortSignal && abortSignal.aborted) {
+        return Promise.reject(new Error('Aborted'));
+    }
+
+    const parsedUrl = new URL(url);
+    const httpModule = parsedUrl.protocol === 'https:' ? https : http;
+    const hostname = parsedUrl.hostname;
+    const isLargeFile = fileSize > 25 * 1024 * 1024;
+    const uploadStart = Date.now();
+
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let bytesReadFromDisk = 0;
+        let streamFinished = false;
+        let prevFlushedBytes = 0;
+        let prevSampleTime = uploadStart;
+        let slowTicks = 0;
+        let monitorTimer = null;
+        let req = null;
+        let readStream = null;
+
+        const cleanup = () => {
+            if (monitorTimer) {
+                clearInterval(monitorTimer);
+                monitorTimer = null;
+            }
+            if (abortSignal && onAbort) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+        };
+
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try { if (readStream) readStream.destroy(); } catch (_) {}
+            try { if (req) req.destroy(); } catch (_) {}
+            reject(err);
+        };
+
+        const onAbort = () => fail(new Error('Aborted'));
+        if (abortSignal) {
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        req = httpModule.request({
+            hostname,
+            port: parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80),
+            path: parsedUrl.pathname + parsedUrl.search,
+            method: 'POST',
+            headers: {
+                ...headers,
+                'Content-Length': fileSize
+            },
+            agent: parsedUrl.protocol === 'https:' ? _waTurboUploadAgent : undefined,
+            timeout: 45000 // 45s socket inactivity timeout while actively streaming
+        }, (res) => {
+            // Follow 3xx redirects cleanly
+            if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                res.resume();
+                cleanup();
+                settled = true;
+                const nextUrl = new URL(res.headers.location, url).toString();
+                streamEncryptedUploadToHost({
+                    url: nextUrl,
+                    filePath,
+                    fileSize,
+                    headers,
+                    hasFallbackHost,
+                    abortSignal
+                }, redirectCount + 1).then(resolve, reject);
+                return;
+            }
+
+            let body = '';
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('error', (err) => fail(err));
+            res.on('end', () => {
+                if (settled) return;
+                cleanup();
+                if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+                    settled = true;
+                    return reject(new Error(`CDN HTTP ${res.statusCode || 'unknown'} on ${hostname}: ${body.slice(0, 200)}`));
+                }
+                if (!streamFinished || bytesReadFromDisk < fileSize) {
+                    settled = true;
+                    return reject(new Error(`Incomplete upload to ${hostname}: sent ${bytesReadFromDisk}/${fileSize} bytes`));
+                }
+                let parsed = null;
+                try {
+                    parsed = JSON.parse(body);
+                } catch (_) {
+                    settled = true;
+                    return reject(new Error(`Invalid JSON response from ${hostname}: ${body.slice(0, 150)}`));
+                }
+                if (!parsed || (!parsed.url && !parsed.direct_path)) {
+                    settled = true;
+                    return reject(new Error(`CDN response missing url/direct_path on ${hostname}: ${body.slice(0, 200)}`));
+                }
+                settled = true;
+                const elapsedSec = Math.max(0.1, (Date.now() - uploadStart) / 1000);
+                const mb = (fileSize / (1024 * 1024)).toFixed(2);
+                const mbps = (fileSize / (1024 * 1024) / elapsedSec).toFixed(2);
+                if (fileSize >= 1024 * 1024) {
+                    console.log(`[TurboUpload] 🚀 Uploaded ${mb} MB via ${hostname} in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)`);
+                }
+                resolve(parsed);
+            });
+        });
+
+        req.on('socket', (socket) => {
+            try {
+                socket.setNoDelay(true);
+                socket.setKeepAlive(true, 10000);
+            } catch (_) {}
+        });
+
+        req.on('error', (err) => fail(err));
+        req.on('timeout', () => fail(new Error(`Upload socket stalled on ${hostname} (inactivity timeout)`)));
+
+        // 4 MB read buffer (64x larger than Node's 64 KB default) for datacenter-speed streaming
+        readStream = fs.createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
+        readStream.on('data', (chunk) => {
+            bytesReadFromDisk += chunk.length;
+        });
+        readStream.on('end', () => {
+            streamFinished = true;
+            // Allow up to 120s for WhatsApp CDN to finalize & hash a 1-2 GB blob after last byte
+            try { req.setTimeout(120000); } catch (_) {}
+        });
+        readStream.on('error', (err) => fail(err));
+
+        // Monitor throughput on large files: fail over immediately if a CDN host is severely throttled (<1 MB/s)
+        if (isLargeFile) {
+            monitorTimer = setInterval(() => {
+                if (settled || streamFinished) return;
+                const now = Date.now();
+                const elapsedSec = (now - uploadStart) / 1000;
+                const flushedBytes = Math.max(0, bytesReadFromDisk - (req.writableLength || 0));
+                const intervalSec = Math.max(0.1, (now - prevSampleTime) / 1000);
+                const recentMBs = (flushedBytes - prevFlushedBytes) / (1024 * 1024) / intervalSec;
+                const avgMBs = flushedBytes / (1024 * 1024) / Math.max(0.1, elapsedSec);
+
+                prevFlushedBytes = flushedBytes;
+                prevSampleTime = now;
+
+                if (hasFallbackHost && elapsedSec >= 20 && avgMBs < 1.0 && recentMBs < 1.0) {
+                    slowTicks++;
+                    if (slowTicks >= 2) {
+                        fail(new Error(`CDN host ${hostname} throttled (${recentMBs.toFixed(2)} MB/s avg ${avgMBs.toFixed(2)} MB/s) — failing over to faster host`));
+                    }
+                } else {
+                    slowTicks = 0;
+                }
+            }, 5000);
+        }
+
+        readStream.pipe(req);
+    });
+}
+
+/**
+ * Creates a custom Baileys WAMediaUploadFunction backed by our Turbo HTTPS uploader.
+ * - Forces a fresh media_conn token before large uploads (>50 MB) so auth never expires mid-upload.
+ * - Respects each CDN host's maxContentLengthBytes limit.
+ * - Fails over immediately from stalled or throttled (<1 MB/s) CDN hosts to fast datacenter hosts.
+ */
+function createTurboWhatsAppUploader(activeConn, abortSignal = null) {
+    if (!activeConn || typeof activeConn.refreshMediaConn !== 'function') {
+        return undefined;
+    }
+    return async (encFilePath, { mediaType, fileEncSha256B64 }) => {
+        if (abortSignal && abortSignal.aborted) {
+            throw new Error('Aborted');
+        }
+        const fileSize = fs.statSync(encFilePath).size;
+        const encHash = encodeURIComponent(fileEncSha256B64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+        const mediaPath = WA_MEDIA_PATH_MAP[mediaType] !== undefined ? WA_MEDIA_PATH_MAP[mediaType] : '/mms/document';
+        const headers = {
+            'Content-Type': 'application/octet-stream',
+            'Origin': 'https://web.whatsapp.com'
+        };
+
+        let lastErr = null;
+        // Up to 2 mediaConn rounds: round 1 uses fresh token for >50MB, round 2 forces brand-new token & host list
+        for (let connRound = 1; connRound <= 2; connRound++) {
+            if (abortSignal && abortSignal.aborted) {
+                throw new Error('Aborted');
+            }
+            const forceRefresh = connRound > 1 || fileSize >= 50 * 1024 * 1024;
+            let uploadInfo = await activeConn.refreshMediaConn(forceRefresh);
+
+            // Also force refresh if existing media_conn TTL is >50% spent
+            if (!forceRefresh && uploadInfo && uploadInfo.ttl && uploadInfo.fetchDate) {
+                const ageMs = Date.now() - new Date(uploadInfo.fetchDate).getTime();
+                if (ageMs > (uploadInfo.ttl * 1000) * 0.5) {
+                    uploadInfo = await activeConn.refreshMediaConn(true);
+                }
+            }
+
+            const rawHosts = (uploadInfo && Array.isArray(uploadInfo.hosts)) ? uploadInfo.hosts : [];
+            // Filter hosts that support this fileSize (respecting maxContentLengthBytes)
+            const eligibleHosts = rawHosts.filter(h => !h.maxContentLengthBytes || h.maxContentLengthBytes >= fileSize);
+            const hostsToTry = eligibleHosts.length > 0 ? eligibleHosts : rawHosts;
+
+            for (let hi = 0; hi < hostsToTry.length; hi++) {
+                if (abortSignal && abortSignal.aborted) {
+                    throw new Error('Aborted');
+                }
+                const { hostname } = hostsToTry[hi];
+                const hasFallbackHost = (hi < hostsToTry.length - 1) || (connRound < 2);
+                const auth = encodeURIComponent(uploadInfo.auth);
+                const url = `https://${hostname}${mediaPath}/${encHash}?auth=${auth}&token=${encHash}`;
+
+                try {
+                    const result = await streamEncryptedUploadToHost({
+                        url,
+                        filePath: encFilePath,
+                        fileSize,
+                        headers,
+                        hasFallbackHost,
+                        abortSignal
+                    });
+                    return {
+                        mediaUrl: result.url,
+                        directPath: result.direct_path,
+                        meta_hmac: result.meta_hmac,
+                        fbid: result.fbid,
+                        ts: result.ts
+                    };
+                } catch (hostErr) {
+                    if (hostErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                        throw new Error('Aborted');
+                    }
+                    lastErr = hostErr;
+                    console.warn(`[TurboUpload] ⚠️ Host ${hostname} failed (${hi + 1}/${hostsToTry.length}, round ${connRound}/2): ${hostErr.message}`);
+                }
+            }
+        }
+        throw lastErr || new Error('Media upload failed on all WhatsApp CDN hosts');
+    };
+}
+
 async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) {
-    if (sendOptions.abortSignal && sendOptions.abortSignal.aborted) {
+    const abortSignal = sendOptions.abortSignal || null;
+    if (abortSignal && abortSignal.aborted) {
         throw new Error('Aborted');
     }
     let targetList = [];
@@ -644,7 +1045,31 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
 
     const primaryJid = targetList[0];
     console.log(`[DanieWatch] Uploading file to primary target (${primaryJid})...`);
-    await waitForConnectionReady(conn, 15000);
+    let activeConn = await waitForConnectionReady(conn, 65000, abortSignal);
+
+    const isHeavyMedia = !!(filePayload && (filePayload.document || filePayload.video || filePayload.audio));
+    const uploadTimeoutMs = isHeavyMedia ? 15 * 60 * 1000 : 120 * 1000;
+
+    // Per-send mediaCache: if CDN upload succeeds and only relayMessage fails on a 50-min WS drop,
+    // the retry on the reconnected socket delivers instantly (0.2s) without re-uploading 1-2 GB!
+    const _localMediaMap = new Map();
+    const uploadMediaCache = {
+        get: async (k) => _localMediaMap.get(k),
+        set: async (k, v) => { _localMediaMap.set(k, v); }
+    };
+
+    const buildSendOpts = (sockConn) => {
+        const opts = sendOptions.quoted ? { quoted: sendOptions.quoted } : {};
+        if (isHeavyMedia) {
+            opts.mediaCache = uploadMediaCache;
+            opts.mediaUploadTimeoutMs = 120000;
+            const turboUpload = createTurboWhatsAppUploader(sockConn, abortSignal);
+            if (turboUpload) {
+                opts.upload = turboUpload;
+            }
+        }
+        return opts;
+    };
 
     // --- FIX 1: Session Primer for private JIDs ---
     // Before sending media to a private number, send a tiny text message first.
@@ -653,57 +1078,79 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
     const isPrivateJid = primaryJid && primaryJid.endsWith('@s.whatsapp.net');
     if (isPrivateJid && !_primedSessions.has(primaryJid)) {
         try {
+            activeConn = await waitForConnectionReady(conn, 30000, abortSignal);
             console.log(`[DanieWatch] Priming Signal session for new private target: ${primaryJid}`);
             // Verify the number exists on WhatsApp first
-            if (typeof conn.onWhatsApp === 'function') {
-                const [exists] = await conn.onWhatsApp(primaryJid.split('@')[0]);
+            if (activeConn && typeof activeConn.onWhatsApp === 'function') {
+                const [exists] = await withTimeoutAndAbort(activeConn.onWhatsApp(primaryJid.split('@')[0]), 15000, 'onWhatsApp check', abortSignal);
                 if (!exists || !exists.exists) {
                     console.error(`[DanieWatch] Target number ${primaryJid} is NOT on WhatsApp! Skipping primer.`);
                 }
             }
             // Send a lightweight text primer to establish the Signal session
-            const primerMsg = await conn.sendMessage(primaryJid, { text: 'DanieWatch' });
+            const primerMsg = await withTimeoutAndAbort(activeConn.sendMessage(primaryJid, { text: 'DanieWatch' }), 30000, 'Session primer', abortSignal);
             if (primerMsg && primerMsg.key && primerMsg.key.id) {
                 _primedSessions.add(primaryJid);
                 console.log(`[DanieWatch] Session primer succeeded for ${primaryJid} (msgId: ${primerMsg.key.id})`);
                 // Small delay to let the session ratchet settle
-                await new Promise(r => setTimeout(r, 2000));
+                await sleepAbortable(2000, abortSignal);
             } else {
-                console.warn(`[DanieWatch] Session primer returned no valid key for ${primaryJid}  session may be broken`);
+                console.warn(`[DanieWatch] Session primer returned no valid key for ${primaryJid} — session may be broken`);
             }
         } catch (primerErr) {
-            console.error(`[DanieWatch] Session primer FAILED for ${primaryJid}:`, primerErr.message);
-            // If the primer itself fails, the media send will almost certainly fail too.
-            // Fall back to the sender's own chat immediately.
-            const senderFallback = cleanJid(sendOptions.senderJid || '');
-            if (senderFallback && senderFallback !== primaryJid) {
-                console.log(`[DanieWatch] Primer failed. Falling back to sender chat: ${senderFallback}`);
-                try {
-                    const fbMsg = await conn.sendMessage(senderFallback, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {});
-                    return fbMsg;
-                } catch (fbErr) {
-                    console.error(`[DanieWatch] Fallback to sender also failed:`, fbErr.message);
+            if (primerErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                throw new Error('Aborted');
+            }
+            const primerMsg = primerErr.message || '';
+            const isPrimerConnErr = /Connection Closed|Connection was lost|Timed Out|timed out|Stream Errored/i.test(primerMsg) || primerErr?.output?.statusCode === 428;
+            console.error(`[DanieWatch] Session primer FAILED for ${primaryJid}:`, primerMsg);
+            if (isPrimerConnErr) {
+                // Connection dropped during primer — wait for reconnect and let main upload loop proceed
+                await waitForConnectionReady(conn, 65000, abortSignal);
+            } else {
+                // Non-connection primer failure — fall back to sender's own chat
+                const senderFallback = cleanJid(sendOptions.senderJid || '');
+                if (senderFallback && senderFallback !== primaryJid) {
+                    console.log(`[DanieWatch] Primer failed. Falling back to sender chat: ${senderFallback}`);
+                    try {
+                        const fbConn = getLiveConn(conn);
+                        const fbMsg = await withTimeoutAndAbort(fbConn.sendMessage(senderFallback, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {}), uploadTimeoutMs, 'Fallback upload', abortSignal);
+                        return fbMsg;
+                    } catch (fbErr) {
+                        console.error(`[DanieWatch] Fallback to sender also failed:`, fbErr.message);
+                    }
                 }
             }
         }
     }
-    
-    // --- FIX 2: Send media with silent-failure detection + connection recovery ---
+
+    // --- FIX 2: Send media with live-socket auto-refresh + connection recovery ---
     let sentMsg = null;
-    const maxUploadAttempts = 5;
+    const maxUploadAttempts = 6;
     for (let attempt = 1; attempt <= maxUploadAttempts; attempt++) {
-        if (sendOptions.abortSignal && sendOptions.abortSignal.aborted) {
+        if (abortSignal && abortSignal.aborted) {
             throw new Error('Aborted');
         }
         try {
-            sentMsg = await conn.sendMessage(primaryJid, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {});
-            
-            // Verify the response has a valid message key  if not, it may be a silent failure
+            // Always resolve the CURRENT live socket before each upload attempt
+            activeConn = await waitForConnectionReady(conn, 65000, abortSignal);
+            if (!activeConn) {
+                throw new Error('Connection Closed (no active WhatsApp socket)');
+            }
+
+            sentMsg = await withTimeoutAndAbort(
+                activeConn.sendMessage(primaryJid, filePayload, buildSendOpts(activeConn)),
+                uploadTimeoutMs,
+                'WhatsApp upload',
+                abortSignal
+            );
+
+            // Verify the response has a valid message key — if not, it may be a silent failure
             if (!sentMsg || !sentMsg.key || !sentMsg.key.id) {
-                console.warn(`[DanieWatch] Upload attempt ${attempt}: sendMessage returned no valid key (silent failure). Retrying...`);
+                console.warn(`[DanieWatch] Upload attempt ${attempt}/${maxUploadAttempts}: sendMessage returned no valid key (silent failure). Retrying...`);
                 sentMsg = null;
                 if (attempt < maxUploadAttempts) {
-                    await new Promise(r => setTimeout(r, attempt * 5000));
+                    await sleepAbortable(Math.min(attempt * 5000, 20000), abortSignal);
                     continue;
                 }
             } else {
@@ -711,35 +1158,53 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
                 break;
             }
         } catch (uploadErr) {
-            const errMsg = uploadErr.message || '';
-            if (errMsg === 'Aborted' || (sendOptions.abortSignal && sendOptions.abortSignal.aborted)) {
+            const errMsg = uploadErr?.message || String(uploadErr || '');
+            if (errMsg === 'Aborted' || (abortSignal && abortSignal.aborted)) {
                 throw new Error('Aborted');
             }
-            const isConnectionError = errMsg.includes('Connection Closed') || errMsg.includes('Connection was lost') || errMsg.includes('Timed Out') || (uploadErr.output && uploadErr.output.statusCode === 408);
+            const errCode = uploadErr?.output?.statusCode;
+            const isConnectionError = /Connection Closed|Connection was lost|Timed Out|timed out|Stream Errored|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|ENOTFOUND|EAI_AGAIN|Precondition Required|Bad Gateway|Service Unavailable/i.test(errMsg)
+                || [408, 428, 500, 502, 503, 504].includes(errCode);
             console.error(`[DanieWatch] Upload attempt ${attempt}/${maxUploadAttempts} failed for ${primaryJid}:`, errMsg);
             if (attempt < maxUploadAttempts) {
-                // Wait longer for connection errors to allow Baileys to fully reconnect
-                const delayMs = isConnectionError ? 20000 : attempt * 5000;
-                console.log(`[DanieWatch] ${isConnectionError ? '⏳ Connection lost  waiting 20s for reconnection...' : `Retrying upload in ${delayMs / 1000}s...`}`);
-                await new Promise(r => setTimeout(r, delayMs));
+                if (isConnectionError) {
+                    console.log(`[DanieWatch] ⏳ Connection/network error — waiting for live WhatsApp reconnection before retry ${attempt + 1}/${maxUploadAttempts}...`);
+                    await sleepAbortable(3000, abortSignal);
+                    await waitForConnectionReady(conn, 65000, abortSignal);
+                    await sleepAbortable(3000, abortSignal);
+                } else {
+                    // Non-connection error (e.g. rejected media/CDN error) — clear cached media URL so next retry uploads fresh
+                    _localMediaMap.clear();
+                    const delayMs = Math.min(attempt * 5000, 20000);
+                    console.log(`[DanieWatch] Retrying upload in ${delayMs / 1000}s...`);
+                    await sleepAbortable(delayMs, abortSignal);
+                }
             }
         }
     }
 
-    // --- FIX 3: Fallback using senderJid (not LID-based 'from') ---
-    // If all attempts failed, fall back to the sender's own chat.
-    // Use sendOptions.senderJid (the real @s.whatsapp.net JID) instead of
-    // sendOptions.from (which can be a LID like "17064693616661@lid"  bogus JID).
+    // --- FIX 3: Fallback using senderJid (not LID-based 'from') on LIVE socket ---
     if (!sentMsg || !sentMsg.key) {
         const fallbackJid = cleanJid(sendOptions.senderJid || sendOptions.from || '');
         if (fallbackJid && fallbackJid !== primaryJid) {
             console.log(`[DanieWatch] All upload attempts failed. Falling back to sender chat: ${fallbackJid}`);
             try {
-                sentMsg = await conn.sendMessage(fallbackJid, filePayload, sendOptions.quoted ? { quoted: sendOptions.quoted } : {});
-                if (sentMsg && sentMsg.key) {
-                    console.log(`[DanieWatch] Fallback upload succeeded to ${fallbackJid}`);
+                const fbConn = await waitForConnectionReady(conn, 30000, abortSignal);
+                if (fbConn) {
+                    sentMsg = await withTimeoutAndAbort(
+                        fbConn.sendMessage(fallbackJid, filePayload, buildSendOpts(fbConn)),
+                        uploadTimeoutMs,
+                        'Fallback upload',
+                        abortSignal
+                    );
+                    if (sentMsg && sentMsg.key) {
+                        console.log(`[DanieWatch] Fallback upload succeeded to ${fallbackJid}`);
+                    }
                 }
             } catch (fbErr) {
+                if (fbErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                    throw new Error('Aborted');
+                }
                 console.error(`[DanieWatch] Fallback upload to ${fallbackJid} also failed:`, fbErr.message);
             }
         }
@@ -748,29 +1213,42 @@ async function sendAndForwardFile(conn, targets, filePayload, sendOptions = {}) 
         }
     }
 
-    // Forward to additional targets
+    // Forward to additional targets using LIVE socket
     if (targetList.length > 1 && sentMsg && sentMsg.key) {
         for (let i = 1; i < targetList.length; i++) {
-            const nextJid = targetList[i];
-            try {
-                console.log(`[DanieWatch] Forwarding uploaded media to target ${i + 1}/${targetList.length}: ${nextJid}`);
-                // Prime secondary private targets too
-                if (nextJid.endsWith('@s.whatsapp.net') && !_primedSessions.has(nextJid)) {
-                    try {
-                        await conn.sendMessage(nextJid, { text: 'DanieWatch' });
-                        _primedSessions.add(nextJid);
-                        await new Promise(r => setTimeout(r, 1500));
-                    } catch (_) {}
-                }
-                if (typeof conn.forwardMessage === 'function') {
-                    await conn.forwardMessage(nextJid, sentMsg, { forceForward: true });
-                } else if (conn.sendMessage) {
-                    await conn.sendMessage(nextJid, { forward: sentMsg });
-                }
-            } catch (fwdErr) {
-                console.error(`[DanieWatch] Failed to forward to target ${nextJid}:`, fwdErr.message);
+            if (abortSignal && abortSignal.aborted) {
+                throw new Error('Aborted');
             }
-            await new Promise(r => setTimeout(r, 1000));
+            const nextJid = targetList[i];
+            for (let fwdAttempt = 1; fwdAttempt <= 2; fwdAttempt++) {
+                try {
+                    const fwdConn = await waitForConnectionReady(conn, 30000, abortSignal);
+                    if (!fwdConn) throw new Error('Connection Closed');
+                    console.log(`[DanieWatch] Forwarding uploaded media to target ${i + 1}/${targetList.length}: ${nextJid}`);
+                    if (nextJid.endsWith('@s.whatsapp.net') && !_primedSessions.has(nextJid)) {
+                        try {
+                            await fwdConn.sendMessage(nextJid, { text: 'DanieWatch' });
+                            _primedSessions.add(nextJid);
+                            await sleepAbortable(1500, abortSignal);
+                        } catch (_) {}
+                    }
+                    if (typeof fwdConn.forwardMessage === 'function') {
+                        await withTimeoutAndAbort(fwdConn.forwardMessage(nextJid, sentMsg, { forceForward: true }), 120000, 'Forward media', abortSignal);
+                    } else if (fwdConn.sendMessage) {
+                        await withTimeoutAndAbort(fwdConn.sendMessage(nextJid, { forward: sentMsg }), 120000, 'Forward media', abortSignal);
+                    }
+                    break;
+                } catch (fwdErr) {
+                    if (fwdErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                        throw new Error('Aborted');
+                    }
+                    console.error(`[DanieWatch] Failed to forward to target ${nextJid} (attempt ${fwdAttempt}/2):`, fwdErr.message);
+                    if (fwdAttempt < 2) {
+                        await sleepAbortable(3000, abortSignal);
+                    }
+                }
+            }
+            await sleepAbortable(1000, abortSignal);
         }
     }
     return sentMsg;
@@ -827,6 +1305,168 @@ function getActiveTargetsAndPrimary(settings, senderJid) {
     return { activeTargets, primaryJid, primaryTarget, destLabel };
 }
 
+let _aria2cAvailable = null;
+
+function isAria2cAvailable() {
+    if (_aria2cAvailable !== null) return _aria2cAvailable;
+    try {
+        execSync('aria2c --version', { stdio: 'ignore', timeout: 5000 });
+        _aria2cAvailable = true;
+    } catch (_) {
+        _aria2cAvailable = false;
+    }
+    return _aria2cAvailable;
+}
+
+function sanitizeFinalMediaFileName(name, fileExt = '') {
+    let clean = String(name || 'Media')
+        .replace(/[:*?"<>|\\/~\x00-\x1f]/g, ' ')
+        .replace(/\.{2,}/g, '.')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const extClean = (fileExt || '').replace(/^\.+/, '').trim().toLowerCase();
+    if (extClean) {
+        // Strip duplicate trailing extension or trailing dots before re-attaching clean extension
+        const extSuffix = '.' + extClean;
+        while (clean.toLowerCase().endsWith(extSuffix)) {
+            clean = clean.slice(0, -extSuffix.length).replace(/\.+$/, '').trim();
+        }
+        clean = clean.replace(/\.+$/, '').trim();
+        if (clean.length > 130) {
+            clean = clean.slice(0, 130).trim();
+        }
+        return `${clean || 'Media'}${extSuffix}`;
+    }
+    return clean.slice(0, 140) || 'Media';
+}
+
+async function downloadWithAria2c(url, tempFilePath, headers, abortSignal = null) {
+    if (!isAria2cAvailable()) return false;
+    if (abortSignal && abortSignal.aborted) {
+        throw new Error('Aborted');
+    }
+
+    const dir = path.dirname(tempFilePath);
+    const outName = path.basename(tempFilePath);
+    const ariaControlFile = tempFilePath + '.aria2';
+    const startMs = Date.now();
+
+    const args = [
+        '--max-connection-per-server=16',
+        '--split=16',
+        '--min-split-size=4M',
+        '--file-allocation=none',
+        '--max-tries=5',
+        '--retry-wait=3',
+        '--connect-timeout=20',
+        '--timeout=60',
+        '--allow-overwrite=true',
+        '--auto-file-renaming=false',
+        '--continue=true',
+        '--summary-interval=0',
+        '--console-log-level=warn',
+        '--check-certificate=false',
+        '-d', dir,
+        '-o', outName
+    ];
+
+    for (const [k, v] of Object.entries(headers || {})) {
+        if (!v || k.toLowerCase() === 'range') continue;
+        args.push(`--header=${k}: ${v}`);
+    }
+    args.push(url);
+
+    console.log('[DanieDownload] ⚡ Starting 16-connection parallel download via aria2c...');
+
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let stderrBuf = '';
+        const proc = spawn('aria2c', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+
+        const cleanupControl = () => {
+            try { if (fs.existsSync(ariaControlFile)) fs.unlinkSync(ariaControlFile); } catch (_) {}
+        };
+
+        const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            try { proc.kill('SIGKILL'); } catch (_) {}
+            cleanupControl();
+            try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+            reject(new Error('Aborted'));
+        };
+
+        if (abortSignal) {
+            if (abortSignal.aborted) {
+                return onAbort();
+            }
+            abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        if (proc.stderr) {
+            proc.stderr.on('data', (d) => {
+                if (stderrBuf.length < 1000) stderrBuf += d.toString('utf8');
+            });
+        }
+
+        proc.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            if (abortSignal) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+            cleanupControl();
+            console.warn('[DanieDownload] aria2c spawn error, falling back to axios:', err.message);
+            resolve(false);
+        });
+
+        proc.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            if (abortSignal) {
+                try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+            }
+            cleanupControl();
+
+            if (code !== 0 || !fs.existsSync(tempFilePath)) {
+                console.warn(`[DanieDownload] aria2c exited with code ${code} (${stderrBuf.trim().slice(0, 180)}). Falling back to axios resume downloader...`);
+                try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                return resolve(false);
+            }
+
+            const fileSize = fs.statSync(tempFilePath).size;
+            if (fileSize < 5000) {
+                console.warn(`[DanieDownload] aria2c downloaded too small file (${fileSize} bytes). Falling back to axios...`);
+                try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                return resolve(false);
+            }
+
+            // Inspect small files (<1 MB) to ensure it's not an HTML error/Cloudflare page
+            if (fileSize < 1000000) {
+                try {
+                    const fd = fs.openSync(tempFilePath, 'r');
+                    const sampleBuf = Buffer.alloc(Math.min(fileSize, 2048));
+                    fs.readSync(fd, sampleBuf, 0, sampleBuf.length, 0);
+                    fs.closeSync(fd);
+                    const sampleStr = sampleBuf.toString('utf8').toLowerCase();
+                    if (sampleStr.includes('<!doctype') || sampleStr.includes('<html') || sampleStr.includes('<head') || sampleStr.includes('access denied') || sampleStr.includes('just a moment...') || sampleStr.includes('cloudflare') || sampleStr.includes('404 not found') || sampleStr.includes('403 forbidden')) {
+                        try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                        console.warn('[DanieDownload] aria2c received HTML error page. Falling back to axios...');
+                        return resolve(false);
+                    }
+                } catch (_) {}
+            }
+
+            const elapsedSec = Math.max(0.1, (Date.now() - startMs) / 1000);
+            const mb = (fileSize / (1024 * 1024)).toFixed(2);
+            const mbps = (fileSize / (1024 * 1024) / elapsedSec).toFixed(2);
+            console.log(`[DanieDownload] ⚡ aria2c download completed: ${mb} MB in ${elapsedSec.toFixed(1)}s (${mbps} MB/s)`);
+            resolve(true);
+        });
+    });
+}
+
 async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abortSignal = null) {
     const parsedUrl = new URL(url);
     const defaultHeaders = {
@@ -871,26 +1511,55 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
         headers['Authorization'] = 'Basic ' + Buffer.from(':' + process.env.PIXELDRAIN_API_KEY.trim()).toString('base64');
     }
 
+    if (fs.existsSync(tempFilePath)) {
+        try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+    }
+
+    // Try 16-connection parallel aria2c downloader first on GitHub Actions / Linux for maximum datacenter speed
+    try {
+        const ariaSuccess = await downloadWithAria2c(url, tempFilePath, headers, abortSignal);
+        if (ariaSuccess) {
+            return {};
+        }
+    } catch (ariaErr) {
+        if (ariaErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+            throw new Error('Aborted');
+        }
+        console.warn('[DanieDownload] aria2c error, falling back to axios:', ariaErr.message);
+    }
+
     let downloadedBytes = 0;
+    let expectedTotalBytes = 0;
     let attempts = 0;
-    const maxAttempts = 3;
+    const maxAttempts = 6;
+    const STALL_TIMEOUT_MS = 90000; // Abort & resume if no bytes arrive for 90s
 
     if (fs.existsSync(tempFilePath)) {
         try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
     }
 
     while (attempts < maxAttempts) {
+        if (abortSignal && abortSignal.aborted) {
+            throw new Error('Aborted');
+        }
         attempts++;
         let writer = null;
         try {
+            // Always sync downloadedBytes with actual bytes flushed on disk before resuming
+            if (fs.existsSync(tempFilePath)) {
+                downloadedBytes = fs.statSync(tempFilePath).size;
+            } else {
+                downloadedBytes = 0;
+            }
+
             const requestHeaders = { ...headers };
             if (downloadedBytes > 0) {
                 requestHeaders['Range'] = `bytes=${downloadedBytes}-`;
-                writer = fs.createWriteStream(tempFilePath, { flags: 'a' });
-                console.log(`[DanieDownload] Attempt ${attempts}: Resuming download from byte ${downloadedBytes}`);
+                writer = fs.createWriteStream(tempFilePath, { flags: 'a', highWaterMark: 4 * 1024 * 1024 });
+                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Resuming download from byte ${downloadedBytes}`);
             } else {
-                writer = fs.createWriteStream(tempFilePath);
-                console.log(`[DanieDownload] Attempt ${attempts}: Starting download`);
+                writer = fs.createWriteStream(tempFilePath, { highWaterMark: 4 * 1024 * 1024 });
+                console.log(`[DanieDownload] Attempt ${attempts}/${maxAttempts}: Starting download`);
             }
 
             const response = await axios({
@@ -907,48 +1576,99 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 console.log(`[DanieDownload] Server returned status ${status} instead of 206. Restarting download.`);
                 writer.end();
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
-                writer = fs.createWriteStream(tempFilePath);
+                writer = fs.createWriteStream(tempFilePath, { highWaterMark: 4 * 1024 * 1024 });
                 downloadedBytes = 0;
+                expectedTotalBytes = 0;
+            }
+
+            // Capture expected total byte size from Content-Range or Content-Length to detect truncated downloads!
+            const contentRange = response.headers && response.headers['content-range'];
+            const contentLengthHeader = response.headers && response.headers['content-length'];
+            if (status === 206 && contentRange) {
+                const rangeMatch = String(contentRange).match(/\/(\d+)\s*$/);
+                if (rangeMatch) {
+                    expectedTotalBytes = parseInt(rangeMatch[1], 10);
+                }
+            } else if (status === 200 && contentLengthHeader) {
+                const parsedLen = parseInt(contentLengthHeader, 10);
+                if (!isNaN(parsedLen) && parsedLen > 0) {
+                    expectedTotalBytes = parsedLen;
+                }
             }
 
             response.data.pipe(writer);
 
             let streamError = null;
             await new Promise((resolve, reject) => {
-                writer.on('finish', resolve);
-                writer.on('error', (err) => {
+                let settled = false;
+                let stallTimer = null;
+                const clearStallTimer = () => {
+                    if (stallTimer) {
+                        clearTimeout(stallTimer);
+                        stallTimer = null;
+                    }
+                };
+                const failStream = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    clearStallTimer();
+                    if (abortSignal && onAbort) {
+                        try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+                    }
                     streamError = err;
+                    try { response.data.destroy(); } catch (_) {}
+                    try { writer.destroy(); } catch (_) {}
                     reject(err);
+                };
+                const resetStallTimer = () => {
+                    clearStallTimer();
+                    stallTimer = setTimeout(() => {
+                        failStream(new Error(`Download stream stalled (no data for ${STALL_TIMEOUT_MS / 1000}s)`));
+                    }, STALL_TIMEOUT_MS);
+                };
+                const onAbort = () => failStream(new Error('Aborted'));
+
+                resetStallTimer();
+
+                writer.on('finish', () => {
+                    if (settled) return;
+                    settled = true;
+                    clearStallTimer();
+                    if (abortSignal && onAbort) {
+                        try { abortSignal.removeEventListener('abort', onAbort); } catch (_) {}
+                    }
+                    resolve();
                 });
-                response.data.on('error', (err) => {
-                    streamError = err;
-                    reject(err);
-                });
+                writer.on('error', (err) => failStream(err));
+                response.data.on('error', (err) => failStream(err));
                 response.data.on('data', (chunk) => {
                     downloadedBytes += chunk.length;
+                    resetStallTimer();
                     // Check abort signal on every chunk to immediately stop download on cancel
                     if (abortSignal && abortSignal.aborted) {
-                        response.data.destroy();
-                        writer.destroy();
-                        reject(new Error('Aborted'));
+                        failStream(new Error('Aborted'));
                     }
                 });
                 if (abortSignal) {
                     if (abortSignal.aborted) {
-                        response.data.destroy();
-                        writer.destroy();
-                        return reject(new Error('Aborted'));
+                        return failStream(new Error('Aborted'));
                     }
-                    abortSignal.addEventListener('abort', () => {
-                        response.data.destroy();
-                        writer.destroy();
-                        reject(new Error('Aborted'));
-                    }, { once: true });
+                    abortSignal.addEventListener('abort', onAbort, { once: true });
                 }
             });
 
             if (!streamError) {
-                console.log(`[DanieDownload] Download completed. Total bytes: ${downloadedBytes}`);
+                // Verify 100% file completeness against actual disk size and Content-Length / Content-Range!
+                const actualDiskBytes = fs.existsSync(tempFilePath) ? fs.statSync(tempFilePath).size : 0;
+                downloadedBytes = actualDiskBytes;
+
+                if (expectedTotalBytes > 0 && actualDiskBytes < expectedTotalBytes) {
+                    const pct = ((actualDiskBytes / expectedTotalBytes) * 100).toFixed(1);
+                    console.warn(`[DanieDownload] ⚠️ Incomplete/truncated download detected: ${actualDiskBytes}/${expectedTotalBytes} bytes (${pct}%). Resuming remaining bytes...`);
+                    throw new Error(`Incomplete download (${actualDiskBytes}/${expectedTotalBytes} bytes, ${pct}%)`);
+                }
+
+                console.log(`[DanieDownload] Download completed. Total bytes: ${actualDiskBytes}${expectedTotalBytes > 0 ? ' (100% verified)' : ''}`);
                 // Reject suspiciously small files (likely HTML error pages, not video/audio)
                 if (downloadedBytes < 5000) {
                     try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
@@ -996,8 +1716,8 @@ async function downloadFileWithResume(url, tempFilePath, customHeaders = {}, abo
                 throw new Error(`Download failed after ${maxAttempts} attempts. Error: ${err.message}`);
             }
             
-            // Wait 2 seconds before retry
-            await new Promise(r => setTimeout(r, 2000));
+            // Progressive abortable backoff before retry
+            await sleepAbortable(Math.min(attempts * 3000, 12000), abortSignal);
         }
     }
 }
@@ -1151,7 +1871,7 @@ class TaskQueueManager {
         this.isProcessing = true;
         const myGeneration = this._cancelGeneration;  // Snapshot: if cancel happens mid-task, generation will differ
         const task = this.queue.shift();
-        startSocketKeepAlive(task?.conn);
+        startSocketKeepAlive(getLiveConn(task?.conn));
         
         const controller = new AbortController();
         const ref = { filePath: null };
@@ -1216,6 +1936,27 @@ class TaskQueueManager {
         return { count, activeAborted };
     }
 
+    skipActive() {
+        if (!this.activeTask) {
+            return { skipped: false, description: null, pendingCount: this.queue.length };
+        }
+        const skippedTask = this.activeTask;
+        try {
+            skippedTask.controller.abort();
+            if (skippedTask.ref && skippedTask.ref.filePath) {
+                const fp = skippedTask.ref.filePath;
+                if (fs.existsSync(fp)) {
+                    try { fs.unlinkSync(fp); } catch (_) {}
+                }
+            }
+        } catch (_) {}
+        return {
+            skipped: true,
+            description: skippedTask.description,
+            pendingCount: this.queue.length
+        };
+    }
+
     remove(index) {
         const num = parseInt(index, 10);
         if (isNaN(num) || num < 1 || num > this.queue.length) {
@@ -1243,7 +1984,7 @@ class TaskQueueManager {
 
         if (cmdName === 'p') {
             const executeFn = async (signal, ref) => {
-                await pCommandHandler(conn, mek, from, senderJid, cmdArgs, reply, signal, ref);
+                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
             };
             const oldTask = this.queue[num - 1];
             this.queue[num - 1] = {
@@ -1255,7 +1996,7 @@ class TaskQueueManager {
             return { success: true, item: this.queue[num - 1] };
         } else if (cmdName === 'd') {
             const executeFn = async (signal, ref) => {
-                await downloadCommandHandler(conn, mek, from, senderJid, cmdArgs, reply, signal, ref);
+                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, cmdArgs, reply, signal, ref);
             };
             const oldTask = this.queue[num - 1];
             this.queue[num - 1] = {
@@ -1275,10 +2016,11 @@ class TaskQueueManager {
             // The actual group resolution happens at execution time
             const oldTask = this.queue[num - 1];
             const newExecuteFn = async (signal, ref) => {
-                // Resolve group at execution time using safeFetchParticipatingGroups
+                // Resolve group at execution time using live socket
                 let groupsObj = {};
                 try {
-                    groupsObj = await conn.groupFetchAllParticipating();
+                    const liveConn = await waitForConnectionReady(conn, 30000, signal);
+                    groupsObj = await liveConn.groupFetchAllParticipating();
                 } catch (_) {}
                 const groups = Object.values(groupsObj).map(g => ({
                     jid: g.id,
@@ -1551,7 +2293,10 @@ async function sendTmdbPosterAndTrailer(conn, targets, title, mediaType = 'movie
             
             for (const tJid of targetList) {
                 try {
-                    await conn.sendMessage(tJid, { image: { url: imgUrl }, caption: caption.trim() });
+                    const liveConn = await waitForConnectionReady(conn, 30000);
+                    if (liveConn) {
+                        await liveConn.sendMessage(tJid, { image: { url: imgUrl }, caption: caption.trim() });
+                    }
                 } catch (e) {
                     console.warn(`[TMDBPoster] Failed to send poster to ${tJid}:`, e.message);
                 }
@@ -1778,14 +2523,17 @@ function getAllPrivateChats(conn, cleanSender) {
 }
 
 let _danieStartupSent = false;
-let _connInstance = null;
 
 const _botSentMessageIds = new Set();
 
 function initUpsertListener(conn) {
+    // Always update the live socket pointer & wake any waiting uploads on open/reconnect
+    _connInstance = conn;
+    _isConnOpen = true;
+    resolveConnectionReadyWaiters();
+
     if (conn.danieDownloadUpsertRegistered) return;
     conn.danieDownloadUpsertRegistered = true;
-    _connInstance = conn;
     if (!conn._startupTime) conn._startupTime = Date.now();
     if (!conn._connectTimeSeconds) conn._connectTimeSeconds = Math.floor(conn._startupTime / 1000);
 
@@ -1800,6 +2548,10 @@ function initUpsertListener(conn) {
                 if (_botSentMessageIds.size > 2000) {
                     const firstKey = _botSentMessageIds.values().next().value;
                     _botSentMessageIds.delete(firstKey);
+                }
+                // Cache sent message proto (4-hour TTL) so group members' Signal/media retries succeed!
+                if (sentMsg.message) {
+                    try { _sentMsgProtoCache.set(sentMsg.key.id, sentMsg.message); } catch (_) {}
                 }
             }
             return sentMsg;
@@ -1927,15 +2679,31 @@ function initUpsertListener(conn) {
                 console.log(`[DanieWatch] 👤 Owner command received in You chat: "${trimmedText.substring(0, 80)}"`);
 
                 const reply = async (textMsg) => {
-                    try {
-                        return await conn.sendMessage(targetJid, { text: textMsg }, { quoted: mek });
-                    } catch (err1) {
-                        if (cleanSender && cleanSender !== targetJid) {
-                            try {
-                                return await conn.sendMessage(cleanSender, { text: textMsg }, { quoted: mek });
-                            } catch (err2) {}
+                    const sendOnce = async () => {
+                        const liveConn = getLiveConn(conn);
+                        if (!liveConn) throw new Error('Connection Closed (no active WhatsApp socket)');
+                        try {
+                            return await liveConn.sendMessage(targetJid, { text: textMsg }, { quoted: mek });
+                        } catch (err1) {
+                            if (cleanSender && cleanSender !== targetJid) {
+                                try {
+                                    const fbConn = getLiveConn(conn);
+                                    return await fbConn.sendMessage(cleanSender, { text: textMsg }, { quoted: mek });
+                                } catch (_) {}
+                            }
+                            throw err1;
                         }
-                        throw err1;
+                    };
+                    try {
+                        return await sendOnce();
+                    } catch (err) {
+                        const errMsg = err?.message || '';
+                        const isConnErr = /Connection Closed|Connection was lost|Timed Out|timed out|Stream Errored/i.test(errMsg) || err?.output?.statusCode === 428;
+                        if (isConnErr) {
+                            await waitForConnectionReady(conn, 25000);
+                            return await sendOnce();
+                        }
+                        throw err;
                     }
                 };
 
@@ -1951,7 +2719,7 @@ function initUpsertListener(conn) {
                     'search', 'aisearch', 'confirm', 'domain', 'domains',
                     'sv', 'sr', 'sh', 'si', 'se', 'seextract', 'serieslinks', 'nexdrive', 'vcloudlinks',
                     'alive', 'allow', 'disallow', 'addowner', 'delowner', 'addsudo', 'delsudo', 'owners', 'allowed', 'sudolist', 'config', 'setgroup', 'dlstatus', 'dlconfig', 'downloadstatus',
-                    'c', 'cancel', 'clearqueue', 'cancelall', 'que', 'queue', 'q', 'qstatus',
+                    'c', 'cancel', 'clearqueue', 'cancelall', 'skip', 'next', 'skipcurrent', 'cancelcurrent', 'que', 'queue', 'q', 'qstatus',
                     'd', 'p',
                     'jid', 'groupid',
                     'createlist', 'list', 'todaylist', 'todayrelease', 'daily', 'create',
@@ -2916,8 +3684,20 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
         const { activeTargets, primaryJid, destLabel } = getActiveTargetsAndPrimary(settings, senderJid);
         const destJid = primaryJid;
 
+        const safeReply = async (textMsg) => {
+            try {
+                return await reply(textMsg);
+            } catch (replyErr) {
+                console.warn('[DanieDownload] Non-fatal status reply failed:', replyErr.message);
+                return null;
+            }
+        };
+
         let totalBytesAllItems = 0;
         const downloadedEpisodesList = [];
+        const failedItems = [];
+        let succeededItemsCount = 0;
+        let lastItemError = null;
         let detectedMediaTitle = '';
         let isSeriesDownload = false;
 
@@ -2928,14 +3708,18 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
             }
             let { customFilename, url } = parseDownloadItem(items[i]);
             let targetFilename = customFilename;
+            let tempFilePath = null;
+            let itemDisplayName = targetFilename || url || `Item ${i + 1}`;
 
             // Direct download bypass (no movie scraping/resolution)
 
             // Basic URL validation
             if (!url.startsWith('http://') && !url.startsWith('https://')) {
-                await reply(`❌ Invalid link format for item ${i + 1}! Skipping.\nParsed URL: \`${url}\``);
+                await safeReply(`❌ Invalid link format for item ${i + 1}! Skipping.\nParsed URL: \`${url}\``);
                 continue;
             }
+
+            try {
 
             // Normalize Pixeldrain URLs via Cloudflare Worker proxy endpoint (bypassing 6GB daily limit)
             if (url.includes('pixeldrain') || url.includes('sriflix.online')) {
@@ -3025,13 +3809,17 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                 }
             }
 
-            const safeTempFilename = (tempFilename || 'download_file')
+            const rawTempClean = (tempFilename || 'download_file')
                 .replace(/[:*?"<>|\\/]/g, '_')
                 .replace(/[\{\}\[\]]/g, '')
                 .replace(/\s+/g, '_')
-                .replace(/_+/g, '_')
-                .slice(0, 80);
-            let tempFilePath = path.join(__dirname, 'tmp_' + Date.now() + '_' + safeTempFilename);
+                .replace(/_+/g, '_');
+            const parsedTempExt = path.extname(rawTempClean);
+            const safeTempExt = (parsedTempExt && parsedTempExt.length <= 8 && /^\.[a-z0-9]+$/i.test(parsedTempExt)) ? parsedTempExt : '';
+            const safeTempStem = (safeTempExt ? rawTempClean.slice(0, -safeTempExt.length) : rawTempClean).slice(0, 72);
+            const safeTempFilename = (safeTempStem || 'download_file') + safeTempExt;
+            tempFilePath = path.join(__dirname, 'tmp_' + Date.now() + '_' + safeTempFilename);
+            itemDisplayName = targetFilename || tempFilename || itemDisplayName;
 
             // If the URL points to a redirector/landing page, resolve it first
             if (isLandingUrl(url)) {
@@ -3171,13 +3959,13 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
             // Archives can be any size — individual files inside are checked after extraction.
             if (!isArchive && sizeInBytes > 2000 * 1024 * 1024) {
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
-                await reply(`❌ File ${tempFilename} is too large (${sizeInMB} MB). Max upload limit is 2 GB.`);
+                await safeReply(`❌ File ${tempFilename} is too large (${sizeInMB} MB). Max upload limit is 2 GB.`);
                 continue;
             }
 
             if (isArchive) {
-                await sendTmdbPosterAndTrailer(conn, activeTargets, tempFilename || targetFilename, 'tv');
-                await reply(`📥 Archive detected: *${tempFilename}* (${sizeInMB} MB). Extracting files...`);
+                await sendTmdbPosterAndTrailer(getLiveConn(conn), activeTargets, tempFilename || targetFilename, 'tv');
+                await safeReply(`📥 Archive detected: *${tempFilename}* (${sizeInMB} MB). Extracting files...`);
                 const targetDir = path.join(__dirname, 'extracted_' + Date.now());
                 try {
                     await extractArchive(tempFilePath, targetDir, tempFilename || ext, abortSignal);
@@ -3208,11 +3996,13 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                         }
                     }
 
-                    // Filter out junk files first to get accurate total count
-                    const validFiles = filesToUpload.filter(fp => {
-                        const bn = path.basename(fp);
-                        return !bn.startsWith('.') && !bn.startsWith('._') && !fp.includes('__MACOSX') && !bn.toLowerCase().includes('.ds_store');
-                    });
+                    // Filter out junk files and sort naturally (E01, E02, ..., E10)
+                    const validFiles = filesToUpload
+                        .filter(fp => {
+                            const bn = path.basename(fp);
+                            return !bn.startsWith('.') && !bn.startsWith('._') && !fp.includes('__MACOSX') && !bn.toLowerCase().includes('.ds_store');
+                        })
+                        .sort((a, b) => path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: 'base' }));
                     const totalFiles = validFiles.length;
                     
                     let uploadedCount = 0;
@@ -3229,90 +4019,129 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
 
                         const extractedFilePath = validFiles[fi];
                         const baseName = path.basename(extractedFilePath);
-                        
-                        const fStats = fs.statSync(extractedFilePath);
-                        const fileSizeInBytes = fStats.size;
-                        const fileSizeInMB = (fileSizeInBytes / (1024 * 1024)).toFixed(2);
-                        
-                        if (fileSizeInBytes > 2000 * 1024 * 1024) {
-                            await reply(` Skipping *${baseName}*  exceeds 2 GB limit (${fileSizeInMB} MB).`);
-                            skippedCount++;
-                            // Delete oversized file immediately
-                            try { if (fs.existsSync(extractedFilePath)) fs.unlinkSync(extractedFilePath); } catch (_) {}
-                            continue;
-                        }
-                        
-                        // Detect mime type of extracted file
-                        let fileMime = 'application/octet-stream';
-                        let fileExt = path.extname(extractedFilePath).substring(1);
-                        try {
-                            const fd = fs.openSync(extractedFilePath, 'r');
-                            const magicBuf = Buffer.alloc(4100);
-                            fs.readSync(fd, magicBuf, 0, 4100, 0);
-                            fs.closeSync(fd);
-                            const detectedType = await fileType.fromBuffer(magicBuf);
-                            if (detectedType) {
-                                fileMime = detectedType.mime;
-                                fileExt = detectedType.ext;
-                            }
-                        } catch (err) {}
-                        
-                        // Keep actual file name as it is, just replace branding with DanieWatch
-                        const rawBaseName = path.basename(extractedFilePath);
-                        const cleanBase = cleanFileName(rawBaseName);
-                        let finalFileName = applyBranding(cleanBase);
+                        let finalFileName = baseName;
 
-                        if (!/DanieWatch/i.test(finalFileName)) {
-                            finalFileName += ' - DanieWatch';
-                        }
-
-                        if (fileExt && !finalFileName.toLowerCase().endsWith('.' + fileExt.toLowerCase())) {
-                            finalFileName += '.' + fileExt;
-                        }
-                        
-                        await reply(`📥 Uploading *${fi + 1}/${totalFiles}*: *${path.basename(finalFileName)}* (${fileSizeInMB} MB)`);
-                        
                         try {
-                            await sendAndForwardFile(conn, activeTargets, {
-                                document: { url: extractedFilePath },
-                                mimetype: fileMime,
-                                fileName: finalFileName
-                            }, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
+                            const fStats = fs.statSync(extractedFilePath);
+                            const fileSizeInBytes = fStats.size;
+                            const fileSizeInMB = (fileSizeInBytes / (1024 * 1024)).toFixed(2);
                             
-                            uploadedCount++;
-                            uploadedFiles.push(path.basename(finalFileName));
-                            console.log(`[DanieDownload]  Uploaded & deleted: ${finalFileName} (${fileSizeInMB} MB)`);
-                        } catch (uploadErr) {
-                            if (uploadErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                            if (fileSizeInBytes === 0) {
+                                await safeReply(`⏭️ Skipping *${baseName}* — empty file (0 bytes).`);
+                                skippedCount++;
+                                continue;
+                            }
+
+                            if (fileSizeInBytes > 2000 * 1024 * 1024) {
+                                await safeReply(`⏭️ Skipping *${baseName}* — exceeds 2 GB limit (${fileSizeInMB} MB).`);
+                                skippedCount++;
+                                continue;
+                            }
+                            
+                            // Detect mime type of extracted file
+                            let fileMime = 'application/octet-stream';
+                            let fileExt = path.extname(extractedFilePath).substring(1);
+                            try {
+                                const fd = fs.openSync(extractedFilePath, 'r');
+                                const magicBuf = Buffer.alloc(4100);
+                                fs.readSync(fd, magicBuf, 0, 4100, 0);
+                                fs.closeSync(fd);
+                                const detectedType = await fileType.fromBuffer(magicBuf);
+                                if (detectedType) {
+                                    fileMime = detectedType.mime;
+                                    fileExt = detectedType.ext;
+                                }
+                            } catch (err) {}
+                            
+                            // Keep actual file name as it is, replace branding with DanieWatch, and sanitize for Android/iOS playback
+                            const rawBaseName = path.basename(extractedFilePath);
+                            const cleanBase = cleanFileName(rawBaseName);
+                            finalFileName = applyBranding(cleanBase);
+
+                            if (!/DanieWatch/i.test(finalFileName)) {
+                                finalFileName += ' - DanieWatch';
+                            }
+
+                            finalFileName = sanitizeFinalMediaFileName(finalFileName, fileExt);
+                            
+                            await safeReply(`📥 Uploading *${fi + 1}/${totalFiles}*: *${path.basename(finalFileName)}* (${fileSizeInMB} MB)`);
+
+                            // Upload with automatic live-socket reconnect + 1 extra cooldown recovery round before skipping
+                            let uploadSucceeded = false;
+                            let lastUploadErr = null;
+                            const maxFileRounds = 2;
+                            for (let round = 1; round <= maxFileRounds; round++) {
+                                if (abortSignal && abortSignal.aborted) {
+                                    throw new Error('Aborted');
+                                }
+                                try {
+                                    await sendAndForwardFile(getLiveConn(conn), activeTargets, {
+                                        document: { url: extractedFilePath },
+                                        mimetype: fileMime,
+                                        fileName: finalFileName
+                                    }, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
+                                    uploadSucceeded = true;
+                                    break;
+                                } catch (roundErr) {
+                                    if (roundErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                                        throw new Error('Aborted');
+                                    }
+                                    lastUploadErr = roundErr;
+                                    if (round < maxFileRounds) {
+                                        console.warn(`[DanieDownload] 🔄 File ${fi + 1}/${totalFiles} (${finalFileName}) failed round ${round}/${maxFileRounds}: ${roundErr.message}. Waiting 10s + reconnecting for final retry...`);
+                                        await sleepAbortable(10000, abortSignal);
+                                        await waitForConnectionReady(conn, 65000, abortSignal);
+                                    }
+                                }
+                            }
+
+                            if (uploadSucceeded) {
+                                uploadedCount++;
+                                uploadedFiles.push(path.basename(finalFileName));
+                                console.log(`[DanieDownload] ✅ Uploaded & deleted: ${finalFileName} (${fileSizeInMB} MB)`);
+                            } else {
+                                const errMsg = lastUploadErr ? lastUploadErr.message : 'Unknown upload error';
+                                failedCount++;
+                                failedFiles.push({ name: path.basename(finalFileName), error: errMsg });
+                                console.error(`[DanieDownload] ⏭️ Skipping failed file (${fi + 1}/${totalFiles}) ${finalFileName}: ${errMsg} — continuing with remaining files!`);
+                                await safeReply(`⏭️ *Skipped (${fi + 1}/${totalFiles}):* *${path.basename(finalFileName)}*\nReason: ${errMsg}\n_Continuing with remaining episodes..._`);
+                            }
+                        } catch (fileErr) {
+                            if (fileErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
                                 console.log('[DanieDownload] Archive upload aborted by user.');
                                 throw new Error('Aborted');
                             }
                             failedCount++;
-                            failedFiles.push({ name: path.basename(finalFileName), error: uploadErr.message });
-                            console.error(`[DanieDownload] R Upload failed for ${finalFileName}: ${uploadErr.message}`);
-                            await reply(`❌ Failed to upload *${path.basename(finalFileName)}*: ${uploadErr.message}`);
+                            failedFiles.push({ name: path.basename(finalFileName), error: fileErr.message });
+                            console.error(`[DanieDownload] ⏭️ Unexpected error on file (${fi + 1}/${totalFiles}) ${finalFileName}: ${fileErr.message} — continuing with remaining files!`);
+                            await safeReply(`⏭️ *Skipped (${fi + 1}/${totalFiles}):* *${path.basename(finalFileName)}*\nReason: ${fileErr.message}\n_Continuing with remaining episodes..._`);
+                        } finally {
+                            // Delete file immediately after upload attempt (success or fail) to free disk space
+                            try { if (fs.existsSync(extractedFilePath)) fs.unlinkSync(extractedFilePath); } catch (_) {}
                         }
+                    }
 
-                        // Delete file immediately after upload attempt (success or fail) to free disk space
-                        try { if (fs.existsSync(extractedFilePath)) fs.unlinkSync(extractedFilePath); } catch (_) {}
+                    if (uploadedCount > 0 || totalFiles === 0) {
+                        succeededItemsCount++;
                     }
                     
-                    let summaryMsg = ` *Archive Complete!*\n📥 Total files: *${totalFiles}*\n📥 Uploaded: *${uploadedCount}*`;
-                    if (skippedCount > 0) summaryMsg += `\n Skipped (too large): *${skippedCount}*`;
+                    let summaryMsg = `✅ *Archive Complete!*\n📥 Total files: *${totalFiles}*\n📥 Uploaded: *${uploadedCount}*`;
+                    if (skippedCount > 0) summaryMsg += `\n⏭️ Skipped (too large/empty): *${skippedCount}*`;
                     if (failedCount > 0) {
-                        summaryMsg += `\n❌ Failed: *${failedCount}*`;
+                        summaryMsg += `\n❌ Failed/Skipped: *${failedCount}*`;
                         failedFiles.forEach(f => {
-                            summaryMsg += `\n   " ${f.name}: ${f.error}`;
+                            summaryMsg += `\n   • ${f.name}: ${f.error}`;
                         });
                     }
                     summaryMsg += `\n🎬 *Sent to:* ${destLabel}`;
-                    await reply(summaryMsg);
+                    await safeReply(summaryMsg);
                 } catch (err) {
                     if (err.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
                         console.log('[DanieDownload] Archive process aborted cleanly.');
                         throw err;
                     }
-                    await reply(`❌ Failed to extract or process archive: ${err.message}`);
+                    await safeReply(`❌ Failed to extract or process archive: ${err.message}`);
+                    throw err;
                 } finally {
                     // Clean up extracted directory (should be mostly empty now)
                     try {
@@ -3337,10 +4166,8 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                     displayName = cleanFileName(tempFilename);
                 }
 
-                let finalFileName = applyBranding(displayName);
-                if (ext && !finalFileName.toLowerCase().endsWith('.' + ext.toLowerCase())) {
-                    finalFileName += '.' + ext;
-                }
+                let finalFileName = sanitizeFinalMediaFileName(applyBranding(displayName), ext);
+                itemDisplayName = finalFileName;
 
                 // Validate file exists and is not empty
                 if (!fs.existsSync(tempFilePath)) {
@@ -3368,13 +4195,39 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                     }
                 }
 
-                await sendAndForwardFile(conn, activeTargets, {
-                    document: { url: tempFilePath },
-                    mimetype: mime,
-                    fileName: finalFileName
-                }, { quoted: destJid === from ? mek : null, from, senderJid });
+                // Upload with automatic live-socket reconnect + 1 extra cooldown recovery round
+                let itemUploaded = false;
+                let lastItemUploadErr = null;
+                for (let round = 1; round <= 2; round++) {
+                    if (abortSignal && abortSignal.aborted) {
+                        throw new Error('Aborted');
+                    }
+                    try {
+                        await sendAndForwardFile(getLiveConn(conn), activeTargets, {
+                            document: { url: tempFilePath },
+                            mimetype: mime,
+                            fileName: finalFileName
+                        }, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
+                        itemUploaded = true;
+                        break;
+                    } catch (roundErr) {
+                        if (roundErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                            throw new Error('Aborted');
+                        }
+                        lastItemUploadErr = roundErr;
+                        if (round < 2) {
+                            console.warn(`[DanieDownload] 🔄 Upload failed for ${finalFileName} (round ${round}/2): ${roundErr.message}. Waiting 10s + reconnecting for final retry...`);
+                            await sleepAbortable(10000, abortSignal);
+                            await waitForConnectionReady(conn, 65000, abortSignal);
+                        }
+                    }
+                }
+                if (!itemUploaded) {
+                    throw lastItemUploadErr || new Error(`Failed to upload ${finalFileName}`);
+                }
 
                 // Accumulate totals & episode info
+                succeededItemsCount++;
                 totalBytesAllItems += preUploadStats.size;
 
                 const epMatch = finalFileName.match(/S\d+\s*E(\d+)/i) || 
@@ -3397,6 +4250,23 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                 // Delete temporary file
                 try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
             }
+            } catch (itemErr) {
+                try { if (tempFilePath && fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch (_) {}
+                if (itemErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) {
+                    throw new Error('Aborted');
+                }
+                lastItemError = itemErr;
+                if (items.length === 1) {
+                    throw itemErr;
+                }
+                failedItems.push({ index: i + 1, name: itemDisplayName, error: itemErr.message });
+                console.error(`[DanieDownload] ⏭️ Skipping failed item ${i + 1}/${items.length} (${itemDisplayName}): ${itemErr.message} — continuing with next item!`);
+                await safeReply(`⏭️ *Skipped item ${i + 1}/${items.length}:* *${itemDisplayName}*\nReason: ${itemErr.message}\n_Continuing with remaining items..._`);
+            }
+        }
+
+        if (items.length > 1 && failedItems.length > 0 && succeededItemsCount === 0 && totalBytesAllItems === 0) {
+            throw lastItemError || new Error('All download items failed.');
         }
 
         // ── Single Consolidated Completion Message ──
@@ -3418,16 +4288,22 @@ async function downloadCommandHandler(conn, mek, from, senderJid, q, reply, abor
                 const showTitle = detectedMediaTitle || 'Series';
                 const epStr = downloadedEpisodesList.length > 0 ? downloadedEpisodesList.join(', ') : 'All Episodes';
 
-                const completionMsg = `✅ *Download Completed!*\n` +
-                                      `🎬 *Title:* *${showTitle}*\n` +
-                                      `📺 *Episodes:* *${epStr}*`;
-                try { await reply(completionMsg); } catch (_) {}
+                let completionMsg = `✅ *Download Completed!*\n` +
+                                    `🎬 *Title:* *${showTitle}*\n` +
+                                    `📺 *Episodes:* *${epStr}*`;
+                if (failedItems.length > 0) {
+                    completionMsg += `\n⏭️ *Skipped/Failed (${failedItems.length}):*`;
+                    failedItems.forEach(fi => {
+                        completionMsg += `\n   • #${fi.index} ${fi.name}: ${fi.error}`;
+                    });
+                }
+                await safeReply(completionMsg);
             } else {
                 const movieTitle = detectedMediaTitle || 'Movie';
                 const completionMsg = `✅ *Download Completed!*\n` +
                                       `🎬 *Title:* *${movieTitle}*\n` +
                                       `📦 *Size:* *${totalSizeStr}*`;
-                try { await reply(completionMsg); } catch (_) {}
+                await safeReply(completionMsg);
             }
         }
 
@@ -3624,14 +4500,15 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
                 });
                 
                 if (fs.existsSync(tempPosterPath)) {
-                    await sendAndForwardFile(conn, activeTargets, {
+                    await sendAndForwardFile(getLiveConn(conn), activeTargets, {
                         image: { url: tempPosterPath },
                         caption: detailsMessage
-                    }, { quoted: destJid === from ? mek : null, from, senderJid });
+                    }, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
                     posterSent = true;
                     try { if (fs.existsSync(tempPosterPath)) fs.unlinkSync(tempPosterPath); } catch (_) {}
                 }
             } catch (err) {
+                if (err.message === 'Aborted' || (abortSignal && abortSignal.aborted)) throw new Error('Aborted');
                 console.error('[DanieDownload] Failed to download/send local TMDB poster:', err.message);
                 if (fs.existsSync(tempPosterPath)) {
                     try { if (fs.existsSync(tempPosterPath)) fs.unlinkSync(tempPosterPath); } catch (_) {}
@@ -3642,10 +4519,11 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
         if (!posterSent) {
             console.log('[DanieDownload] Sending TMDB details caption as text fallback...');
             try {
-                await sendAndForwardFile(conn, activeTargets, {
+                await sendAndForwardFile(getLiveConn(conn), activeTargets, {
                     text: detailsMessage
-                }, { quoted: destJid === from ? mek : null, from, senderJid });
+                }, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
             } catch (txtErr) {
+                if (txtErr.message === 'Aborted' || (abortSignal && abortSignal.aborted)) throw new Error('Aborted');
                 console.error('[DanieDownload] Failed to send TMDB text details fallback:', txtErr.message);
             }
         }
@@ -3710,7 +4588,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
                                 videoPayload.jpegThumbnail = videoThumbBuf;
                             }
 
-                            await sendAndForwardFile(conn, activeTargets, videoPayload, { quoted: destJid === from ? mek : null, from, senderJid });
+                            await sendAndForwardFile(getLiveConn(conn), activeTargets, videoPayload, { quoted: destJid === from ? mek : null, from, senderJid, abortSignal });
                             console.log(`[DanieDownload] Successfully sent trailer video for ${tmdb.title}`);
                             await updatePStatus(`✅ *[2/3] Trailer video sent to:* *${destLabel}*`, true);
                         }
@@ -3719,6 +4597,7 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
                     console.log(`[DanieDownload] Could not resolve direct YouTube video URL for trailer. Skipping trailer.`);
                 }
             } catch (err) {
+                if (err.message === 'Aborted' || (abortSignal && abortSignal.aborted)) throw new Error('Aborted');
                 console.error('[DanieDownload] Trailer download/upload failed (skipping):', err.message);
             } finally {
                 try { if (fs.existsSync(tempTrailerPath)) fs.unlinkSync(tempTrailerPath); } catch (_) {}
@@ -3740,15 +4619,19 @@ async function pCommandHandler(conn, mek, from, senderJid, q, reply, abortSignal
             const downloadQuery = downloadItems.join(', ');
             console.log(`[DanieWatch] Executing media downloads for .p command: ${downloadQuery}`);
             await updatePStatus(`⏳ *[3/3] Initializing media download(s)...*`, true);
-            await downloadCommandHandler(conn, mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true);
-            await updatePStatus(` *[3/3] Completed processing for:* *${tmdb.title}*`, true);
+            await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, abortSignal, activeDownloadRef, null, true);
+            await updatePStatus(`✅ *[3/3] Completed processing for:* *${tmdb.title}*`, true);
         } else {
-            await updatePStatus(` *Processing completed for:* *${tmdb.title}*`, true);
+            await updatePStatus(`✅ *Processing completed for:* *${tmdb.title}*`, true);
         }
 
     } catch (error) {
+        if ((abortSignal && abortSignal.aborted) || error.message === 'Aborted') {
+            console.log('[DanieDownload] P command aborted cleanly.');
+            throw new Error('Aborted');
+        }
         console.error('P command error:', error);
-        reply(`❌ Failed to process P command: ${error.message}`);
+        try { await reply(`❌ Failed to process P command: ${error.message}`); } catch (_) {}
     }
 }
 
@@ -4268,10 +5151,13 @@ DANIE_COMMANDS['listque'] = async (conn, mek, from, senderJid, args, reply) => {
 
                 for (const [groupJid, releases] of groupsMap) {
                     try {
+                        const liveConn = await waitForConnectionReady(conn, 30000, signal);
+                        if (!liveConn) throw new Error('Connection Closed');
+
                         // Get group name from metadata
                         let groupName = groupJid;
                         try {
-                            const metadata = await conn.groupMetadata(groupJid);
+                            const metadata = await liveConn.groupMetadata(groupJid);
                             groupName = metadata.subject || groupJid;
                         } catch (_) {
                             // Try loading from settings as fallback
@@ -4286,17 +5172,17 @@ DANIE_COMMANDS['listque'] = async (conn, mek, from, senderJid, args, reply) => {
                         // Fetch all group participants for @all mention
                         let allJids = [];
                         try {
-                            const metadata = await conn.groupMetadata(groupJid);
+                            const metadata = await liveConn.groupMetadata(groupJid);
                             if (metadata && metadata.participants) {
                                 allJids = metadata.participants.map(p => p.id);
                             }
                         } catch (_) {}
 
-                        // Send to the group with @all mentions (no pinning)
-                        await conn.sendMessage(groupJid, {
+                        // Send to the group with @all mentions (no pinning) using retryable live-socket helper
+                        await sendAndForwardFile(liveConn, [groupJid], {
                             text: listMsg,
                             mentions: allJids
-                        });
+                        }, { from, senderJid, abortSignal: signal });
 
                         sentCount++;
                         groupSummaries.push(`  👥 *${groupName}* — ${releases.length} post(s)`);
@@ -4323,7 +5209,7 @@ DANIE_COMMANDS['listque'] = async (conn, mek, from, senderJid, args, reply) => {
                 console.error('[QList] Per-group release list error:', qlistErr.message);
                 // Fallback to legacy single-group createlist
                 if (typeof DANIE_COMMANDS['createlist'] === 'function') {
-                    await DANIE_COMMANDS['createlist'](conn, mek, from, senderJid, '', reply);
+                    await DANIE_COMMANDS['createlist'](getLiveConn(conn), mek, from, senderJid, '', reply);
                 }
             }
         }
@@ -4520,7 +5406,7 @@ DANIE_COMMANDS['d'] = async (conn, mek, from, senderJid, args, reply) => {
                 saveSettings(tempSettings);
             }
             try {
-                await downloadCommandHandler(conn, mek, from, senderJid, effectiveArgs, reply, signal, ref);
+                await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
             } finally {
                 // Restore original settings after task completes (if shortcut was used)
                 if (originalSettings) {
@@ -4605,7 +5491,7 @@ DANIE_COMMANDS['p'] = async (conn, mek, from, senderJid, args, reply) => {
                 saveSettings(tempSettings);
             }
             try {
-                await pCommandHandler(conn, mek, from, senderJid, effectiveArgs, reply, signal, ref);
+                await pCommandHandler(getLiveConn(conn), mek, from, senderJid, effectiveArgs, reply, signal, ref);
             } finally {
                 // Restore original settings after task completes (if shortcut was used)
                 if (originalSettings) {
@@ -4688,6 +5574,20 @@ DANIE_COMMANDS['c'] = async (conn, mek, from, senderJid, args, reply) => {
 DANIE_COMMANDS['cancel'] = DANIE_COMMANDS['c'];
 DANIE_COMMANDS['clearqueue'] = DANIE_COMMANDS['c'];
 DANIE_COMMANDS['cancelall'] = DANIE_COMMANDS['c'];
+
+DANIE_COMMANDS['skip'] = async (conn, mek, from, senderJid, args, reply) => {
+    const res = globalTaskQueue.skipActive();
+    if (!res.skipped) {
+        return reply(`ℹ️ No active task is running right now.\n📋 Pending in queue: *${res.pendingCount}*`);
+    }
+    const nextMsg = res.pendingCount > 0
+        ? `\n▶️ Continuing automatically with the next queued task (*${res.pendingCount}* remaining).`
+        : `\n✅ Queue is now idle.`;
+    await reply(`⏭️ *Skipped Active Task:*\n📌 ${res.description}${nextMsg}`);
+};
+DANIE_COMMANDS['next'] = DANIE_COMMANDS['skip'];
+DANIE_COMMANDS['skipcurrent'] = DANIE_COMMANDS['skip'];
+DANIE_COMMANDS['cancelcurrent'] = DANIE_COMMANDS['skip'];
 
 DANIE_COMMANDS['que'] = async (conn, mek, from, senderJid, args, reply) => {
     await reply(globalTaskQueue.getStatus());
@@ -5420,7 +6320,7 @@ async function executeFallbackDownload(conn, mek, from, senderJid, state, chosen
                 console.log(`[DanieSearch] VCloud Attempt ${i + 1}: Trying ${cand.name} (${cand.href})...`);
                 
                 try {
-                    await downloadCommandHandler(conn, mek, from, senderJid, downloadQuery, reply, signal, ref, cand.name, true);
+                    await downloadCommandHandler(getLiveConn(conn), mek, from, senderJid, downloadQuery, reply, signal, ref, cand.name, true);
                     downloadSuccess = true;
                     console.log(`[DanieSearch] VCloud Attempt ${i + 1} (${cand.name}) succeeded!`);
                     break;
@@ -5685,7 +6585,10 @@ async function handleSearchReply(conn, mek, senderJid, text, reply) {
                             const updateText = ` *EmbedMaster Download Progress:*\n< *File:* "${formattedFileName}"\n= *Quality:* ${chosenQuality.quality}\n= *Downloaded:* ${info.downloadedMB} MB / ~${info.totalEstMB} MB (${info.percentage}%)\n= *Speed:* ${info.speedMBs} MB/s`;
                             if (globalProgressState.statusMsg && globalProgressState.statusMsg.key) {
                                 try {
-                                    await conn.sendMessage(globalProgressState.statusMsg.from || from, { text: updateText, edit: globalProgressState.statusMsg.key });
+                                    const liveConn = getLiveConn(conn);
+                                    if (liveConn) {
+                                        await liveConn.sendMessage(globalProgressState.statusMsg.from || from, { text: updateText, edit: globalProgressState.statusMsg.key });
+                                    }
                                 } catch (_) {}
                             }
                         }
@@ -5708,7 +6611,10 @@ async function handleSearchReply(conn, mek, senderJid, text, reply) {
                     try {
                         const uploadText = `= *Uploading to WhatsApp:* "${formattedFileName}"\n= *File Size:* ${verification.sizeMB.toFixed(2)} MB\n${durationText}\n⏳ Sending video document to chat...`;
                         if (globalProgressState.statusMsg && globalProgressState.statusMsg.key) {
-                            await conn.sendMessage(globalProgressState.statusMsg.from || from, { text: uploadText, edit: globalProgressState.statusMsg.key });
+                            const liveConn = getLiveConn(conn);
+                            if (liveConn) {
+                                await liveConn.sendMessage(globalProgressState.statusMsg.from || from, { text: uploadText, edit: globalProgressState.statusMsg.key });
+                            }
                         }
                     } catch (_) {}
 
@@ -5719,19 +6625,23 @@ async function handleSearchReply(conn, mek, senderJid, text, reply) {
                         caption: `🎬 *${formattedFileName.replace(/\.mp4$/i, '')}*\n📥 *Quality:* ${chosenQuality.quality}\n📥 *Size:* ${verification.sizeMB.toFixed(2)}MB\n${durationText}\n\nDownloaded via DanieBot (.si)`
                     };
 
-                    await sendAndForwardFile(conn, activeTargets, filePayload, { from: mek.key.remoteJid, senderJid: cleanJid(senderJid) });
+                    await sendAndForwardFile(getLiveConn(conn), activeTargets, filePayload, { from: mek.key.remoteJid, senderJid: cleanJid(senderJid), abortSignal: signal });
 
                     try {
                         const completeText = ` *Upload Completed:* "${formattedFileName}" (${verification.sizeMB.toFixed(2)} MB)\n${durationText}`;
                         if (statusMsg && statusMsg.key) {
-                            await conn.sendMessage(from, { text: completeText, edit: statusMsg.key });
+                            const liveConn = getLiveConn(conn);
+                            if (liveConn) {
+                                await liveConn.sendMessage(from, { text: completeText, edit: statusMsg.key });
+                            }
                         }
                     } catch (_) {}
                 } catch (dlErr) {
                     console.error('[StreamIMDB] Download/upload error:', dlErr);
                     try {
-                        if (statusMsg && statusMsg.key) {
-                            await conn.sendMessage(from, { text: `R StreamIMDB download/upload failed for "${formattedFileName}": ${dlErr.message}`, edit: statusMsg.key });
+                        const liveConn = getLiveConn(conn);
+                        if (statusMsg && statusMsg.key && liveConn) {
+                            await liveConn.sendMessage(from, { text: `❌ StreamIMDB download/upload failed for "${formattedFileName}": ${dlErr.message}`, edit: statusMsg.key });
                         } else {
                             await reply(`❌ StreamIMDB download/upload failed for "${formattedFileName}": ${dlErr.message}`);
                         }
@@ -7636,8 +8546,12 @@ cmd({
     }
 });
 
-// Export initUpsertListener, globalTaskQueue, isTaskRunning, and downloadCommandHandler
+// Export initUpsertListener, connection helpers, globalTaskQueue, isTaskRunning, and handlers
 module.exports.initUpsertListener = initUpsertListener;
+module.exports.notifyConnectionClosed = notifyConnectionClosed;
+module.exports.getLiveConn = getLiveConn;
+module.exports.getCachedSentMessage = getCachedSentMessage;
+module.exports.createTurboWhatsAppUploader = createTurboWhatsAppUploader;
 module.exports.globalTaskQueue = globalTaskQueue;
 module.exports.isTaskRunning = isTaskRunning;
 module.exports.downloadCommandHandler = downloadCommandHandler;
